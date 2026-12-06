@@ -3,6 +3,7 @@
 #include "config.h"
 #include "utilities.h"
 #include "state.h"
+#include <esp_task_wdt.h>
 
 // retain=true is used for topics that represent the current state of the device 
 //(e.g., location, battery status, device status, modem status).
@@ -12,20 +13,39 @@ TinyGsmClient client(modem);
 
 PubSubClient mqttClient(client);
 
+// Commands that arrive in the first moments after subscribing are the
+// broker's RETAINED copies, not something just sent. Executing those would
+// replay an old command at every connection (a retained "reboot" = endless
+// reboots), so they are ignored. Commands must be published NOT retained.
+static const unsigned long COMMAND_IGNORE_AFTER_SUBSCRIBE_MS = 1500;
+static unsigned long commandsIgnoreUntil = 0;
+
 void callback(char* topic, byte* payload, unsigned int length) {
   String message;
-  for (int i = 0; i < length; i++) {
+  for (unsigned int i = 0; i < length; i++) {
     message += (char)payload[i];
   }
-  
-  // Serial.print("MQTT Message [");
-  // Serial.print(topic);
-  // Serial.print("]: ");
-  // Serial.println(message);
-
-  // Check for reboot/power off/stop alarm command
-  if (String(topic) == MQTT_TOPIC_COMMAND) {
-    message.trim();
+  message.trim();
+  String t(topic);
+ 
+  // Remote disarm: a retained setting, read at every connection.
+  // "ON" = behave as if the key fob were here; anything else (incl. empty) = OFF.
+  if (t == MQTT_TOPIC_DISARM) {
+    bool on = message.equalsIgnoreCase("on");
+    if (on != rtcRemoteDisarm || !remoteDisarmReceived) {
+      Serial.println(String("Remote disarm: ") + (on ? "ON" : "OFF"));
+    }
+    rtcRemoteDisarm = on;
+    remoteDisarmReceived = true;
+    return;
+  }
+ 
+  // Commands: only live ones, never queued or retained.
+  if (t == MQTT_TOPIC_COMMAND) {
+    if ((long)(millis() - commandsIgnoreUntil) < 0) {
+      Serial.println("Command ignored (retained copy?): " + message);
+      return;
+    }
     if (message.equalsIgnoreCase("reboot")) {
       Serial.println("Reboot command received via MQTT.");
       mqttFlush();
@@ -33,13 +53,18 @@ void callback(char* topic, byte* payload, unsigned int length) {
     }
     else if (message.equalsIgnoreCase("power_off")) {
       Serial.println("Power off command received via MQTT.");
-      mqttFlush();
       powerOffRequested = true;
     }
     else if (message.equalsIgnoreCase("stop_alarm")) {
       Serial.println("Stop alarm command received via MQTT.");
-      mqttFlush();
       stopAlarmRequested = true;
+    }
+    else if (message.equalsIgnoreCase("locate")) {
+      Serial.println("Locate command received via MQTT.");
+      locateRequested = true;
+    }
+    else {
+      Serial.println("Unknown command: " + message);
     }
   }
 }
@@ -52,8 +77,11 @@ bool connectToMQTT(int maxAttempts) {
   String clientId = "ESPTracer-" + String((uint32_t)ESP.getEfuseMac(), HEX);
 
   for (int i = 1; i <= maxAttempts; i++) {
+    esp_task_wdt_reset();   // feed the watchdog: each attempt can take a while
     Serial.printf("MQTT connect attempt %d/%d...\n", i, maxAttempts);
-    if (mqttClient.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD)) {
+    // Last Will: if we vanish without a goodbye, the broker publishes "lost" (retained)
+    if (mqttClient.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD,
+                          MQTT_TOPIC_CONNECTION, 1, true, "{\"conn\":\"lost\"}")) {
       Serial.println("Connected to MQTT broker");
       mqttClient.subscribe(MQTT_TOPIC_COMMAND);
       return true;

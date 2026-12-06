@@ -24,8 +24,11 @@
 #define MQTT_TOPIC_ALARM   "esptracer/alarm"   // not retained -- immediate ALARM notification
 #define MQTT_TOPIC_STATE   "esptracer/state"   // retained -- DISARMED / ARMED / ALARM
 #define MQTT_TOPIC_POWER   "esptracer/power"   // retained -- power source, vehicle voltage, power events
+#define MQTT_TOPIC_CONNECTION "esptracer/connection" // retained -- online / offline / lost (Last Will)
+#define MQTT_TOPIC_DISARM  "esptracer/disarm"  // retained, written BY YOU -- "ON" / "OFF" remote disarm
 
 #define MQTT_RETRY_INTERVAL_MS 15000           // reconnect attempt interval while tracking
+#define REMOTE_DISARM_WAIT_MS  3000            // after connecting: max wait for the retained remote-disarm value
 
 // ------------------------------------------------------------------
 // Cellular (GPRS)
@@ -66,6 +69,12 @@
 #define PARKED_TIMEOUT_MS (3UL * 60UL * 1000UL)  // DISARMED: no motion this long = parked, stop tracking  [TEST: 60000]
 #define MOTION_TIMEOUT_MS (2UL * 60UL * 1000UL)  // ALARM: no motion this long = end of alarm tracking     [TEST: 60000]
 #define ALARM_RETRY_INTERVAL_S 60                // alarm not delivered (no network): retry after this
+#define HEARTBEAT_INTERVAL_H   12                // asleep (not ALARM): "still alive" report every N hours (0 = off)  [TEST: 0 or 1]
+
+// ------------------------------------------------------------------
+// Robustness
+// ------------------------------------------------------------------
+#define WDT_TIMEOUT_S 180   // watchdog: restart if the code is stuck this long
 
 // ------------------------------------------------------------------
 // Vehicle power sensing (divider 100k / 27k on VEHICLE_VOLTAGE_PIN)

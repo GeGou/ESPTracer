@@ -1,0 +1,223 @@
+# ==================================================================
+# ESPTracer - Home Assistant MQTT entities
+# Same place as before (under your mqtt: section).
+#
+# "device: &esptracer_device" is defined once on the first entity and
+# reused everywhere with "device: *esptracer_device" (a YAML anchor),
+# so the device details live in one place.
+# ==================================================================
+
+sensor:
+  # === BATTERY VOLTAGE (V) ===
+  - name: "Battery Voltage"
+    unique_id: esptracer_battery_voltage
+    state_topic: "esptracer/battery"
+    value_template: "{{ value_json.battery | float }}"
+    unit_of_measurement: "V"
+    device_class: voltage
+    icon: mdi:battery
+    device: &esptracer_device
+      identifiers: ["esptracer_device"]
+      name: "ESPTracer"
+      manufacturer: "Custom"
+      model: "LilyGO T-SIM7000G"
+
+  # === BATTERY LEVEL (%) ===
+  - name: "Battery Level"
+    unique_id: esptracer_battery_level
+    state_topic: "esptracer/battery"
+    value_template: "{{ value_json.batteryLevel | int }}"
+    unit_of_measurement: "%"
+    device_class: battery
+    icon: mdi:battery-high
+    device: *esptracer_device
+
+  # === SPEED ===
+  - name: "Speed"
+    unique_id: esptracer_speed
+    state_topic: "esptracer/location"
+    value_template: "{{ value_json.speed | float }}"
+    unit_of_measurement: "km/h"
+    device_class: speed
+    icon: mdi:speedometer
+    device: *esptracer_device
+
+  # === ALTITUDE ===
+  - name: "Altitude"
+    unique_id: esptracer_altitude
+    state_topic: "esptracer/location"
+    value_template: "{{ value_json.altitude | float }}"
+    unit_of_measurement: "m"
+    icon: mdi:altimeter
+    device: *esptracer_device
+
+  # === GPS ACCURACY ===
+  - name: "Accuracy"
+    unique_id: esptracer_accuracy
+    state_topic: "esptracer/location"
+    value_template: "{{ value_json.gps_accuracy | float }}"
+    unit_of_measurement: "m"
+    icon: mdi:crosshairs-gps
+    device: *esptracer_device
+
+  # === MODEM SIGNAL ===
+  - name: "Signal Quality"
+    unique_id: esptracer_signal_quality
+    state_topic: "esptracer/modem"
+    value_template: "{{ value_json.signalQuality }}"
+    unit_of_measurement: "CSQ"
+    icon: mdi:signal-cellular-3
+    device: *esptracer_device
+
+  # === STATE (ALARM / ARMED / DISARMED) ===
+  - name: "Device State"
+    unique_id: esptracer_state
+    state_topic: "esptracer/state"
+    value_template: "{{ value | upper }}"
+    device_class: enum
+    options:
+      - "DISARMED"
+      - "ARMED"
+      - "ALARM"
+    icon: mdi:shield-car
+    device: *esptracer_device
+
+  # === NEW: POWER SOURCE (vehicle / battery) ===
+  - name: "Power Source"
+    unique_id: esptracer_power_source
+    state_topic: "esptracer/power"
+    value_template: "{{ value_json.source }}"
+    device_class: enum
+    options:
+      - "vehicle"
+      - "battery"
+    icon: mdi:car-battery
+    device: *esptracer_device
+
+  # === NEW: VEHICLE (MOTORCYCLE) BATTERY VOLTAGE ===
+  - name: "Vehicle Voltage"
+    unique_id: esptracer_vehicle_voltage
+    state_topic: "esptracer/power"
+    value_template: "{{ value_json.vehicle_v | float }}"
+    unit_of_measurement: "V"
+    device_class: voltage
+    icon: mdi:car-battery
+    device: *esptracer_device
+
+  # === NEW: LAST POWER EVENT (status / power_lost / power_restored / power_cut) ===
+  - name: "Power Event"
+    unique_id: esptracer_power_event
+    state_topic: "esptracer/power"
+    value_template: "{{ value_json.event }}"
+    device_class: enum
+    options:
+      - "status"
+      - "power_lost"
+      - "power_restored"
+      - "power_cut"
+    icon: mdi:flash-alert
+    device: *esptracer_device
+
+  # === NEW: CONNECTION (online / offline / lost) ===
+  # offline = disconnected on purpose (sleeping), lost = vanished (Last Will)
+  - name: "Connection"
+    unique_id: esptracer_connection
+    state_topic: "esptracer/connection"
+    value_template: "{{ value_json.conn }}"
+    device_class: enum
+    options:
+      - "online"
+      - "offline"
+      - "lost"
+    icon: mdi:lan-connect
+    device: *esptracer_device
+
+  # === NEW: WATCHDOG RESTARTS ===
+  # Should stay 0. If it keeps rising, something in the firmware gets stuck.
+  - name: "Watchdog Restarts"
+    unique_id: esptracer_wdt_resets
+    state_topic: "esptracer/connection"
+    value_template: "{{ value_json.wdt_resets | default(0) | int }}"
+    state_class: total_increasing
+    entity_category: diagnostic
+    icon: mdi:restart-alert
+    device: *esptracer_device
+
+# === DEVICE SLEEP / AWAKE STATUS ===
+binary_sensor:
+  - name: "Device Sleeping"
+    unique_id: esptracer_sleeping_status
+    state_topic: "esptracer/status"
+    value_template: "{{ 'ON' if value_json.sleeping else 'OFF' }}"
+    icon: mdi:sleep
+    device: *esptracer_device
+
+# === DEVICE TRACKER (MAP) ===
+# Position comes from latitude / longitude / gps_accuracy in the JSON.
+# (The old state_topic + value_json.state is removed: the payload has no "state".)
+device_tracker:
+  - name: "GPS Tracker"
+    unique_id: esptracer_tracker
+    json_attributes_topic: "esptracer/location"
+    icon: mdi:crosshairs-gps
+    device: *esptracer_device
+
+# === NEW: ALARM EVENT (not retained, fires once per alarm) ===
+event:
+  - name: "Alarm"
+    unique_id: esptracer_alarm_event
+    state_topic: "esptracer/alarm"
+    event_types:
+      - "ALARM_TRIGGERED"
+    value_template: '{"event_type": "{{ value_json.event }}"}'
+    icon: mdi:alarm-light
+    device: *esptracer_device
+
+# === NEW: REMOTE DISARM (retained setting, not a command) ===
+# ON = the tracker behaves as if the key fob were next to it. Remember to
+# switch it OFF again, otherwise the bike is never armed.
+switch:
+  - name: "Remote Disarm"
+    unique_id: esptracer_remote_disarm
+    command_topic: "esptracer/disarm"
+    state_topic: "esptracer/disarm"
+    payload_on: "ON"
+    payload_off: "OFF"
+    state_on: "ON"
+    state_off: "OFF"
+    retain: true
+    qos: 1
+    icon: mdi:shield-off-outline
+    device: *esptracer_device
+
+# === REMOTE COMMANDS (BUTTONS, never retained) ===
+# They only reach the tracker while it is awake (tracking or a report).
+button:
+  - name: "Reboot"
+    unique_id: esptracer_reboot_button
+    command_topic: "esptracer/command"
+    payload_press: "reboot"
+    icon: mdi:restart
+    device: *esptracer_device
+
+  - name: "Power Off"
+    unique_id: esptracer_power_off_button
+    command_topic: "esptracer/command"
+    payload_press: "power_off"
+    icon: mdi:power
+    device: *esptracer_device
+
+  - name: "Stop Alarm"
+    unique_id: esptracer_stop_alarm_button
+    command_topic: "esptracer/command"
+    payload_press: "stop_alarm"
+    icon: mdi:alarm-light-off-outline
+    device: *esptracer_device
+
+  # NEW
+  - name: "Locate"
+    unique_id: esptracer_locate_button
+    command_topic: "esptracer/command"
+    payload_press: "locate"
+    icon: mdi:map-marker-radius
+    device: *esptracer_device

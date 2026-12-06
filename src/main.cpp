@@ -30,10 +30,20 @@
 // Wake sources:  ext1 = motion sensor (HIGH)
 //                ext0 = vehicle power lost (divider pin LOW), only armed
 //                       when we go to sleep on vehicle power
-//                timer = retry an alarm that could not be delivered
+//                timer = retry an alarm that could not be delivered, or
+//                        otherwise the heartbeat (HEARTBEAT_INTERVAL_H)
 //
-// MQTT commands (STOP_ALARM / POWER_OFF / REBOOT) arrive whenever the modem
-// is on: continuously in vehicle mode, during the short reports in battery mode.
+// Robustness:    a task watchdog restarts the ESP32 if the code is stuck
+//                for WDT_TIMEOUT_S; an ALARM in progress resumes after it.
+//
+// MQTT commands (STOP_ALARM / POWER_OFF / REBOOT / LOCATE) arrive whenever the
+// modem is on: continuously in vehicle mode, during the short reports in battery
+// mode. They are never queued: a command sent while the device sleeps is lost.
+//
+// Remote disarm: a RETAINED "ON" / "OFF" on MQTT_TOPIC_DISARM. It is a setting,
+// not a command: the device reads it on every connection (also at the heartbeat),
+// keeps it in RTC memory, and while it is ON behaves as if the key fob were here.
+// Before an alarm event goes out, the device first waits to read it.
 // ==================================================================
 
 #include <Arduino.h>
@@ -44,6 +54,7 @@
 #include <BLEDevice.h>
 #include "state.h"
 #include "driver/rtc_io.h"
+#include <esp_task_wdt.h>
 
 // ==================================================================
 // SENSOR SELECTION
@@ -64,6 +75,89 @@
   #error "You must enable at least one of USE_SW420 / USE_MPU6050"
 #endif
 
+// ==================================================================
+// Settings. Defaults are here so the file compiles as is;
+// any of them can be overridden in config.h.
+// ==================================================================
+
+// --- Tracking ---
+#ifndef TRACK_INTERVAL_MS
+#define TRACK_INTERVAL_MS          10000   // vehicle power: position every 10 s
+#endif
+#ifndef BATTERY_REPORT_INTERVAL_MS
+#define BATTERY_REPORT_INTERVAL_MS 300000  // battery, DISARMED: report every 5 min (0 = only when parked)
+#endif
+#ifndef BATTERY_ALARM_INTERVAL_MS
+#define BATTERY_ALARM_INTERVAL_MS  30000   // battery, ALARM: position every 30 s
+#endif
+#ifndef GPS_FIX_TIMEOUT_MS
+#define GPS_FIX_TIMEOUT_MS         60000   // battery report: max wait for a GPS fix
+#endif
+
+// --- Motion ---
+#ifndef WAKE_VERIFY_WINDOW_MS
+#define WAKE_VERIFY_WINDOW_MS  15000  // after a motion wake: window (from boot) to confirm real motion
+#endif
+#ifndef WAKE_VERIFY_COUNT
+#define WAKE_VERIFY_COUNT      3      // motion events needed in that window (incl. the wake itself)
+#endif
+#ifndef MOTION_DEBOUNCE_MS
+#define MOTION_DEBOUNCE_MS     1000   // ISR debounce
+#endif
+
+// --- Key fob ---
+#ifndef BLE_SCAN_SECONDS
+#define BLE_SCAN_SECONDS       3      // blocking scan length
+#endif
+#ifndef BLE_RSSI_KEEP
+#define BLE_RSSI_KEEP          -95    // DISARMED: fob still counts as present down to this RSSI
+#endif
+#ifndef FOB_MISSING_SCANS
+#define FOB_MISSING_SCANS      2      // DISARMED: consecutive missed scans before arming
+#endif
+
+// --- Network ---
+#ifndef MQTT_RETRY_INTERVAL_MS
+#define MQTT_RETRY_INTERVAL_MS 15000  // reconnect attempt interval while tracking
+#endif
+#ifndef REMOTE_DISARM_WAIT_MS
+#define REMOTE_DISARM_WAIT_MS  3000   // after connecting: max wait for the retained remote-disarm value
+#endif
+#ifndef MQTT_TOPIC_CONNECTION
+#define MQTT_TOPIC_CONNECTION "esptracer/connection"  // retained: online / offline / lost (LWT)
+#endif
+#ifndef HEARTBEAT_INTERVAL_H
+#define HEARTBEAT_INTERVAL_H   12     // while asleep (not in ALARM): wake and report every N hours (0 = off)
+#endif
+#ifndef WDT_TIMEOUT_S
+#define WDT_TIMEOUT_S          180    // reboot if the code is stuck this long (longer than any single modem call)
+#endif
+#ifndef ALARM_RETRY_INTERVAL_S
+#define ALARM_RETRY_INTERVAL_S 60     // if the alarm could not be delivered, retry after this
+#endif
+#ifndef MQTT_TOPIC_POWER
+#define MQTT_TOPIC_POWER "esptracer/power"
+#endif
+
+// --- Vehicle power sensing ---
+// Divider: 12V --[R1 100k]--+--[R2 27k]-- GND, midpoint -> VEHICLE_VOLTAGE_PIN
+// (+ 3.3V zener and 100nF across R2 for protection / noise).
+#ifndef VEHICLE_VOLTAGE_PIN
+#define VEHICLE_VOLTAGE_PIN    33
+#endif
+#ifndef VEHICLE_DIVIDER_RATIO
+#define VEHICLE_DIVIDER_RATIO  4.7037f  // (R1 + R2) / R2 = 127k / 27k. Calibrate with a multimeter.
+#endif
+#ifndef VEHICLE_PRESENT_V
+#define VEHICLE_PRESENT_V      9.0f     // above this = on vehicle power
+#endif
+#ifndef POWER_CHECK_INTERVAL_MS
+#define POWER_CHECK_INTERVAL_MS 1000
+#endif
+#ifndef POWER_CHANGE_CONFIRM
+#define POWER_CHANGE_CONFIRM   3        // consecutive checks before switching mode (ignores cranking dips)
+#endif
+
 #if defined(USE_MPU6050) && (VEHICLE_VOLTAGE_PIN == MOTION_INT_PIN)
   #error "VEHICLE_VOLTAGE_PIN and MOTION_INT_PIN (MPU6050 INT) are the same pin. Move one of them."
 #endif
@@ -76,10 +170,16 @@
 // ==================================================================
 RTC_DATA_ATTR int  rtcDeviceState = STATE_DISARMED;
 RTC_DATA_ATTR bool powerCutPending = false;  // a power-cut alarm still has to be reported
+RTC_DATA_ATTR uint32_t rtcWatchdogResets = 0; // how many times the watchdog / a crash restarted us
 
 // Set by callback() in mqttManager (keep these names; declared extern there)
 volatile bool stopAlarmRequested = false;
 volatile bool powerOffRequested  = false;
+volatile bool locateRequested    = false;
+volatile bool remoteDisarmReceived = false;  // set by callback() when the retained value arrives
+
+// Remote disarm (see top). Survives deep sleep; set by callback().
+RTC_DATA_ATTR bool rtcRemoteDisarm = false;
 
 BLEScan* pBLEScan = nullptr;
 static bool modemPowered    = false;
@@ -99,6 +199,34 @@ static int motionEventsInWindow = 0;
 // ==================================================================
 void goToSleep();
 void fullPowerOff();
+
+// ==================================================================
+// Watchdog: if the code gets stuck (a modem call that never returns, a
+// hang in a library) for WDT_TIMEOUT_S, the ESP32 restarts by itself
+// instead of staying frozen with the modem on. Every loop feeds it.
+// RTC memory (the state) survives the restart, so an ALARM continues.
+// ==================================================================
+void watchdogStart() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = WDT_TIMEOUT_S * 1000;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);  // also updates it if already running
+#endif
+  esp_task_wdt_add(NULL);  // watch this task (setup / main flow)
+}
+
+inline void feedWatchdog() {
+  esp_task_wdt_reset();
+}
+
+bool wasCrashReset() {
+  esp_reset_reason_t r = esp_reset_reason();
+  return r == ESP_RST_TASK_WDT || r == ESP_RST_INT_WDT || r == ESP_RST_WDT || r == ESP_RST_PANIC;
+}
 
 const char* stateNameOf(int s) {
   switch (s) {
@@ -221,6 +349,7 @@ uint16_t takeMotionEvents() {
 bool verifyMotionAfterWake() {
   int count = 1 + takeMotionEvents();  // +1 = the pulse that woke us
   while (millis() < WAKE_VERIFY_WINDOW_MS) {
+    feedWatchdog();
     count += takeMotionEvents();
     if (count >= WAKE_VERIFY_COUNT) {
       Serial.printf("Motion verified (%d/%d)\n", count, WAKE_VERIFY_COUNT);
@@ -328,19 +457,40 @@ bool scanForKeyFob(int minRssi) {
 }
 
 // ==================================================================
+// Connection status for the app (retained on MQTT_TOPIC_CONNECTION):
+//   online  : connected now
+//   offline : disconnected on purpose (going to sleep, modem off)
+//   lost    : the broker lost us without a goodbye (Last Will, set in connectToMQTT)
+// ==================================================================
+void publishConnection(const char* conn) {
+  if (!mqttClient.connected()) return;
+  char buf[64];
+  snprintf(buf, sizeof(buf), "{\"conn\":\"%s\",\"wdt_resets\":%lu}", conn,
+           (unsigned long)rtcWatchdogResets);
+  mqttClient.publish(MQTT_TOPIC_CONNECTION, buf, true);
+}
+
+// ==================================================================
 // Modem / connectivity. Never sleeps by itself: returns false on failure.
 // ==================================================================
 bool powerUpConnectivity() {
   pinMode(MODEM_DTR_PIN, OUTPUT);
   digitalWrite(MODEM_DTR_PIN, LOW);  // keep the modem out of sleep
 
-  modemPowerOn();
+  // After a watchdog restart the modem may still be on, and a PWRKEY
+  // pulse would then switch it OFF: pulse it only if it doesn't answer.
+  if (modem.testAT(1000)) {
+    Serial.println("Modem already on.");
+  } else {
+    modemPowerOn();
+    delay(5000);
+  }
   modemPowered = true;
-  delay(5000);
 
   Serial.println("Check modem online.");
   int attempts = 0;
   while (!modem.testAT(1000)) {
+    feedWatchdog();
     attempts++;
     if (attempts > 20) {
       Serial.println("Modem not responding -> giving up for this cycle.");
@@ -364,6 +514,7 @@ bool powerUpConnectivity() {
   Serial.println(APN);
   int gprsRetries = 0;
   while (!modem.gprsConnect(APN, GPRS_USER, GPRS_PASS)) {
+    feedWatchdog();
     gprsRetries++;
     Serial.println("GPRS connect failed, signal quality: " + String(modem.getSignalQuality()));
     checkModemStatus();
@@ -380,10 +531,12 @@ bool powerUpConnectivity() {
   delay(500);
 
   // Also sets callback() and subscribes to MQTT_TOPIC_COMMAND
+  feedWatchdog();
   if (!connectToMQTT(5)) {
     Serial.println("MQTT unavailable -> giving up for this cycle.");
     return false;
   }
+  publishConnection("online");
   return true;
 }
 
@@ -397,7 +550,10 @@ void powerDownModem() {
   modem.poweroff();
 
   unsigned long t0 = millis();
-  while (modem.testAT(500) && millis() - t0 < 10000) delay(500);
+  while (modem.testAT(500) && millis() - t0 < 10000) {
+    feedWatchdog();
+    delay(500);
+  }
 
   if (modem.testAT(500)) {
     Serial.println("WARNING: modem still responding after power-off.");
@@ -407,9 +563,29 @@ void powerDownModem() {
   modemPowered = false;
 }
 
+// Right after connecting: wait for the retained remote-disarm value and apply it.
+// If nothing arrives (no retained value, or it was cleared) it counts as OFF:
+// failing towards "armed" is the safe side for an anti-theft device.
+void syncRemoteDisarm() {
+  unsigned long t0 = millis();
+  while (!remoteDisarmReceived && millis() - t0 < REMOTE_DISARM_WAIT_MS) {
+    mqttClient.loop();
+    delay(20);
+  }
+  if (!remoteDisarmReceived && rtcRemoteDisarm) {
+    Serial.println("No remote-disarm value on the broker -> OFF.");
+    rtcRemoteDisarm = false;
+  }
+  if (rtcRemoteDisarm && rtcDeviceState != STATE_DISARMED) {
+    Serial.println("🔓 Remote disarm is ON -> DISARMED, no alarm.");
+    rtcDeviceState = STATE_DISARMED;
+  }
+}
+
 // Modem on + the "hello" messages. Used when continuous tracking starts.
 bool startSession() {
   if (!powerUpConnectivity()) return false;
+  syncRemoteDisarm();  // BEFORE the alarm event: it may cancel it
 
   publishStateTopic();
   if (rtcDeviceState == STATE_ALARM && !alarmAnnounced) {
@@ -428,6 +604,7 @@ bool startSession() {
 // end of a battery report). Not "sleeping": that is goToSleep()'s job.
 void endSession() {
   if (mqttClient.connected()) {
+    publishConnection("offline");
     mqttClient.loop();
     delay(200);
     mqttClient.disconnect();
@@ -447,10 +624,13 @@ void keepMqttAlive(unsigned long now) {
   lastRetry = now;
 
   Serial.println("MQTT disconnected -> reconnecting...");
+  feedWatchdog();
   if (!modem.isGprsConnected()) {
     modem.gprsConnect(APN, GPRS_USER, GPRS_PASS);
   }
+  feedWatchdog();
   if (connectToMQTT(1)) {
+    publishConnection("online");
     publishStateTopic();  // let the app know where we are after the gap
   }
 }
@@ -477,6 +657,7 @@ void reportOnce(const char* why) {
     endSession();  // modem may be half-way on: switch it off
     return;
   }
+  syncRemoteDisarm();
 
   publishStateTopic();
   if (rtcDeviceState == STATE_ALARM && !alarmAnnounced) {
@@ -492,6 +673,7 @@ void reportOnce(const char* why) {
   unsigned long t0 = millis();
   bool sent = false;
   while (!sent && millis() - t0 < GPS_FIX_TIMEOUT_MS) {
+    feedWatchdog();
     mqttClient.loop();
     sent = sendLocation();
     if (!sent) delay(2000);
@@ -509,12 +691,16 @@ void reportOnce(const char* why) {
 }
 
 // ==================================================================
-// State decision. Sets rtcDeviceState, returns true if we should track.
+// State decision. Sets rtcDeviceState and says what to do in this wake.
 // ==================================================================
-bool decideState(bool fobPresent, bool motionWake, bool timerWake, bool powerCutWake) {
+enum WakeAction { ACT_SLEEP, ACT_TRACK, ACT_HEARTBEAT };
+
+WakeAction decideState(bool fobPresent, bool motionWake, bool timerWake,
+                       bool powerCutWake, bool crashReset) {
   int oldState = rtcDeviceState;
   int newState;
-  bool track;
+  bool track = false;
+  bool heartbeat = false;
 
   if (powerCutWake) {
     float v = readVehicleVoltage();
@@ -533,11 +719,20 @@ bool decideState(bool fobPresent, bool motionWake, bool timerWake, bool powerCut
       powerCutPending = true;
       track = true;
     }
+  } else if (timerWake && oldState != STATE_ALARM) {
+    // Heartbeat: one report ("still here, all fine"), no tracking.
+    newState = fobPresent ? STATE_DISARMED
+             : (oldState == STATE_DISARMED ? STATE_ARMED : oldState);
+    heartbeat = true;
   } else if (fobPresent) {
     // Owner is here. Track only if the bike is really moving
     // (power-on / timer wake: track right away).
     newState = STATE_DISARMED;
     track = !motionWake || verifyMotionAfterWake();
+  } else if (crashReset && oldState == STATE_ALARM) {
+    // The watchdog restarted us in the middle of an alarm: carry on.
+    newState = STATE_ALARM;
+    track = true;
   } else if (!motionWake && !timerWake) {
     // Power-on / reset without the fob: start armed, never straight to alarm.
     newState = STATE_ARMED;
@@ -556,10 +751,10 @@ bool decideState(bool fobPresent, bool motionWake, bool timerWake, bool powerCut
     newState = track ? STATE_ALARM : STATE_ARMED;
   }
 
-  Serial.printf("State: %s -> %s (%s)\n", stateNameOf(oldState),
-                stateNameOf(newState), track ? "tracking" : "sleep");
+  Serial.printf("State: %s -> %s (%s)\n", stateNameOf(oldState), stateNameOf(newState),
+                track ? "tracking" : heartbeat ? "heartbeat" : "sleep");
   rtcDeviceState = newState;
-  return track;
+  return track ? ACT_TRACK : heartbeat ? ACT_HEARTBEAT : ACT_SLEEP;
 }
 
 // ==================================================================
@@ -585,6 +780,10 @@ void runTracking() {
                 readVehicleVoltage(), continuous ? "continuous" : "low-power");
 
   if (continuous && !startSession()) return;  // ALARM stays ALARM -> retried by timer
+  if (continuous && !vehicle && rtcDeviceState != STATE_ALARM) {
+    endSession();        // remote disarm cancelled the alarm, and we're on battery:
+    continuous = false;  // continue in low-power mode
+  }
 
   unsigned long lastMotion     = millis();
   unsigned long lastSend       = 0;
@@ -598,6 +797,7 @@ void runTracking() {
   takeMotionEvents();  // discard events from before tracking started
 
   while (true) {
+    feedWatchdog();
     unsigned long now = millis();
 
     // --- Power source (debounced, so engine cranking doesn't flip modes) ---
@@ -641,6 +841,23 @@ void runTracking() {
         return;
       }
     }
+    if (locateRequested) {
+      locateRequested = false;
+      Serial.println("Command LOCATE received -> position now.");
+      sendNow = true;  // low-power mode: the report that received it already sends one
+    }
+    if (rtcRemoteDisarm && rtcDeviceState == STATE_ALARM) {
+      // Remote disarm switched ON during an alarm: same as the fob returning.
+      Serial.println("🔓 Remote disarm ON -> DISARMED, tracking continues.");
+      rtcDeviceState = STATE_DISARMED;
+      fobMissedScans = 0;
+      if (mqttClient.connected()) publishStateTopic();
+      if (!vehicle && continuous) {
+        endSession();
+        continuous = false;
+        lastReport = millis();
+      }
+    }
 
     // --- Motion ---
     if (takeMotionEvents() > 0 && processMotionEvent(now)) {
@@ -650,7 +867,7 @@ void runTracking() {
     // --- Key fob check (both states) ---
     if (now - lastBleScan >= BLE_RESCAN_INTERVAL_MS) {
       Serial.println("Re-scanning for key fob...");
-      bool fob = scanForKeyFob(fobThreshold());
+      bool fob = scanForKeyFob(fobThreshold()) || rtcRemoteDisarm;  // remote disarm = "fob here"
       lastBleScan = millis();
 
       if (rtcDeviceState == STATE_ALARM && fob) {
@@ -724,6 +941,7 @@ static void shutdownPeripherals() {
   if (mqttClient.connected()) {
     publishDeviceStatus(true);  // sleeping = true
     publishBatteryStatus();
+    publishConnection("offline");
     mqttClient.loop();
     delay(200);
     mqttClient.disconnect();
@@ -752,6 +970,11 @@ void goToSleep() {
   if (rtcDeviceState == STATE_ALARM) {
     Serial.printf("Alarm not delivered -> retry in %d s\n", ALARM_RETRY_INTERVAL_S);
     esp_sleep_enable_timer_wakeup((uint64_t)ALARM_RETRY_INTERVAL_S * 1000000ULL);
+  } else if (HEARTBEAT_INTERVAL_H > 0) {
+    // Heartbeat: a short "still alive" report every few hours. If the app
+    // stops hearing it, the tracker was removed, broken or has no signal.
+    Serial.printf("Next heartbeat in %d h\n", HEARTBEAT_INTERVAL_H);
+    esp_sleep_enable_timer_wakeup((uint64_t)HEARTBEAT_INTERVAL_H * 3600ULL * 1000000ULL);
   }
 
   Serial.printf("Sleeping in state %s (%s power)\n", stateNameOf(rtcDeviceState),
@@ -776,6 +999,14 @@ void fullPowerOff() {
 void setup() {
   Serial.begin(115200);
   Serial.println("ESPTracer starting...");
+  watchdogStart();
+
+  bool crashReset = wasCrashReset();
+  if (crashReset) {
+    rtcWatchdogResets++;
+    Serial.printf("⚠️ Restarted by watchdog/crash (total: %lu)\n",
+                  (unsigned long)rtcWatchdogResets);
+  }
 
   pinMode(BOARD_LED_PIN, OUTPUT);
   digitalWrite(BOARD_LED_PIN, HIGH);  // LED off
@@ -797,9 +1028,15 @@ void setup() {
   // BLE first: cheap, and it tells us whether the expensive modem is needed at all
   setupBLE();
   bool fobPresent = scanForKeyFob(fobThreshold());
+  if (!fobPresent && rtcRemoteDisarm) {
+    Serial.println("🔓 Remote disarm is ON -> treated as key fob present.");
+    fobPresent = true;
+  }
 
-  if (decideState(fobPresent, motionWake, timerWake, powerCutWake)) {
-    runTracking();
+  switch (decideState(fobPresent, motionWake, timerWake, powerCutWake, crashReset)) {
+    case ACT_TRACK:     runTracking();            break;
+    case ACT_HEARTBEAT: reportOnce("heartbeat");  break;
+    case ACT_SLEEP:                               break;
   }
   goToSleep();
 }
