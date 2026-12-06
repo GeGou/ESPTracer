@@ -2,7 +2,7 @@
 #include <Arduino.h>
 
 void callback(char* topic, byte* payload, unsigned int length);
-void connectToMQTT();
+bool connectToMQTT(int maxAttempts = 5);
 void publishLocation(float lat, float lng, float alt=0, float speed=0, float accuracy=0);
 void publishBatteryStatus();
 void publishModemStatus();

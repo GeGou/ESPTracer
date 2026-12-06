@@ -44,22 +44,24 @@ void callback(char* topic, byte* payload, unsigned int length) {
   }
 }
 
-void connectToMQTT() {
+bool connectToMQTT(int maxAttempts) {
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
   mqttClient.setCallback(callback);
 
-  while (!mqttClient.connected()) {
-    
-    Serial.println("Connection to MQTT Broker ...");
-    if (mqttClient.connect("ESP32Client", MQTT_USERNAME, MQTT_PASSWORD)) {
+  // Unique client ID: two devices with the same ID kick each other off the broker
+  String clientId = "ESPTracer-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+
+  for (int i = 1; i <= maxAttempts; i++) {
+    Serial.printf("MQTT connect attempt %d/%d...\n", i, maxAttempts);
+    if (mqttClient.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD)) {
       Serial.println("Connected to MQTT broker");
       mqttClient.subscribe(MQTT_TOPIC_COMMAND);
-    } else {
-      Serial.print("⚠️ Failed to connect to MQTT broker. Error: ");
-      Serial.println(mqttClient.state());
-      delay(2000);
+      return true;
     }
+    Serial.printf("⚠️ MQTT failed, state=%d\n", mqttClient.state());
+    if (i < maxAttempts) delay(2000);
   }
+  return false;
 }
 
 void publishLocation(float lat, float lng, float alt, float speed, float accuracy) {

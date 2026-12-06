@@ -29,7 +29,6 @@ extern PubSubClient mqttClient;
 #define MODEM_RX_PIN     26
 #define MODEM_DTR_PIN    25 // Pin to control modem sleep (DTR)
 
-#define MODEM_GPS_EN_PIN 48 // Pin to enable/disable GPS
 #define MODEM_GPS_EN_LEVEL 1 // 1 = HIGH to enable GPS, 0 = LOW to enable GPS
 
 #define BOARD_PWRKEY_PIN 4  // Pin to control modem power on/off
@@ -63,8 +62,3 @@ extern PubSubClient mqttClient;
 #define BLE_FAIR_SIGNAL      -70    // 3-4 meters away
 #define BLE_WEAK_SIGNAL      -80    // 4-6 meters away
 #define BLE_NO_SIGNAL        -90    // Out of range
-
-// The better the signal level, the closer the BLE Tag need to be
-#define BLE_RSSI -85    // Select wanted signal level
-
-#define uS_TO_S_FACTOR 1000UL  // Conversion factor for micro seconds to seconds
