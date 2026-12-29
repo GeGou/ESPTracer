@@ -74,6 +74,7 @@
 // ------------------------------------------------------------------
 // Robustness
 // ------------------------------------------------------------------
+#define NETWORK_TIMEOUT_MS  120000UL    // nework registration: max wait after modem power-up
 #define WDT_TIMEOUT_S 300   // watchdog: restart if the code is stuck this long
 
 // ------------------------------------------------------------------
