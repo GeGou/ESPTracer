@@ -18,3 +18,29 @@ automation:
       # - service: siren.turn_on
       #   target:
       #     entity_id: siren.my_siren
+
+# Not tested yet
+
+# automation:
+#   - alias: "ESPTracer - Alarm and Power Cut Notifications"
+#     trigger:
+#       - platform: state
+#         entity_id: event.esptracer_alarm
+#         id: alarm
+#       - platform: state
+#         entity_id: sensor.esptracer_power_event
+#         to: "power_cut"
+#         id: power_cut
+#       - platform: state
+#         entity_id: sensor.esptracer_connection
+#         to: "lost"
+#         for: "00:05:00"
+#         id: lost
+#     action:
+#       - service: notify.mobile_app_<your_device>  # change to your mobile app notification service
+#         data:
+#           title: "ESPTracer"
+#           message: >
+#             {% if trigger.id == 'alarm' %}🚨 Alarm! The vehicle is moving without the key.
+#             {% elif trigger.id == 'power_cut' %}⚡ Power cut! The vehicle's power supply has been disconnected.
+#             {% else %}📵 Connection lost! The tracker has been offline for more than 5 minutes.{% endif %}

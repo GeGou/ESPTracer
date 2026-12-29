@@ -1,11 +1,10 @@
 #include <Arduino.h>
 #include <mqttManager.h>
-#include "config.h"
-#include "utilities.h"
+#include "settings.h"   // config.h + utilities.h + defaults
 #include "state.h"
 #include <esp_task_wdt.h>
 
-// retain=true is used for topics that represent the current state of the device 
+// retain=true is used for topics that represent the current state of the device
 //(e.g., location, battery status, device status, modem status).
 
 TinyGsm modem(SerialAT);
@@ -27,7 +26,7 @@ void callback(char* topic, byte* payload, unsigned int length) {
   }
   message.trim();
   String t(topic);
- 
+
   // Remote disarm: a retained setting, read at every connection.
   // "ON" = behave as if the key fob were here; anything else (incl. empty) = OFF.
   if (t == MQTT_TOPIC_DISARM) {
@@ -39,7 +38,7 @@ void callback(char* topic, byte* payload, unsigned int length) {
     remoteDisarmReceived = true;
     return;
   }
- 
+
   // Commands: only live ones, never queued or retained.
   if (t == MQTT_TOPIC_COMMAND) {
     if ((long)(millis() - commandsIgnoreUntil) < 0) {
@@ -81,9 +80,12 @@ bool connectToMQTT(int maxAttempts) {
     Serial.printf("MQTT connect attempt %d/%d...\n", i, maxAttempts);
     // Last Will: if we vanish without a goodbye, the broker publishes "lost" (retained)
     if (mqttClient.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD,
-                          MQTT_TOPIC_CONNECTION, 1, true, "{\"conn\":\"lost\"}")) {
+                           MQTT_TOPIC_CONNECTION, 1, true, "{\"conn\":\"lost\"}")) {
       Serial.println("Connected to MQTT broker");
+      remoteDisarmReceived = false;
+      commandsIgnoreUntil = millis() + COMMAND_IGNORE_AFTER_SUBSCRIBE_MS;
       mqttClient.subscribe(MQTT_TOPIC_COMMAND);
+      mqttClient.subscribe(MQTT_TOPIC_DISARM);  // the broker sends its retained value right away
       return true;
     }
     Serial.printf("⚠️ MQTT failed, state=%d\n", mqttClient.state());
@@ -93,7 +95,7 @@ bool connectToMQTT(int maxAttempts) {
 }
 
 void publishLocation(float lat, float lng, float alt, float speed, float accuracy) {
-  String payload = "{\"latitude\":" + String(lat, 6) + ",\"longitude\":" + String(lng, 6) + ",\"altitude\":" + 
+  String payload = "{\"latitude\":" + String(lat, 6) + ",\"longitude\":" + String(lng, 6) + ",\"altitude\":" +
     String(alt, 2) + ",\"speed\":" + String(speed, 2) + ",\"gps_accuracy\":" + String(accuracy, 2) + "}";
   if (!mqttClient.publish(MQTT_TOPIC_LOC, payload.c_str(), true)) { // retained
     Serial.println("⚠️  Failed to publish location data!");
@@ -110,7 +112,7 @@ void publishBatteryStatus() {
   if (!mqttClient.publish(MQTT_TOPIC_BAT, payload.c_str(), true)) { // retained
     Serial.println("⚠️  Failed to publish battery status!");
   } else {
-    Serial.println("Battery voltage: " + String(voltage, 2) + " V (" + String(percent) + "%)");    
+    Serial.println("Battery voltage: " + String(voltage, 2) + " V (" + String(percent) + "%)");
   }
 }
 
@@ -137,12 +139,11 @@ void publishModemStatus() {
   if (!mqttClient.publish(MQTT_TOPIC_MODEM, payload.c_str(), true)) { // retained
     Serial.println("⚠️  Failed to publish modem status!");
   } else {
-    // Serial.println("Modem Info: " + modemInfo);    
-    Serial.println("Signal Quality: " + signalQuality);    
+    // Serial.println("Modem Info: " + modemInfo);
+    Serial.println("Signal Quality: " + signalQuality);
   }
 }
 
-// -> It's not finished, maybe it doesn't need to exist.
 // Publish an alarm event to the MQTT topic (not retained, because we want to notify only when the event occurs)
 void publishAlarmEvent() {
   String payload = "{\"event\":\"ALARM_TRIGGERED\",\"uptime_ms\":" + String(millis()) + "}";
@@ -171,8 +172,6 @@ float ReadBatteryVoltage() {
 
   uint32_t raw_mv = analogReadMilliVolts(BOARD_BAT_ADC_PIN);  // mV
   float voltage = (raw_mv / 1000.0) * VOLTAGE_DIVIDER; // convert to volts
-  // uint32_t voltage = analogReadMilliVolts(BOARD_BAT_ADC_PIN);  // mV
-  // voltage *= VOLTAGE_DIVIDER; // convert to volts
 
   // sanity check
   if (voltage < 2.5 || voltage > 5.0) return 0;

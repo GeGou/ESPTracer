@@ -74,7 +74,7 @@
 // ------------------------------------------------------------------
 // Robustness
 // ------------------------------------------------------------------
-#define WDT_TIMEOUT_S 180   // watchdog: restart if the code is stuck this long
+#define WDT_TIMEOUT_S 300   // watchdog: restart if the code is stuck this long
 
 // ------------------------------------------------------------------
 // Vehicle power sensing (divider 100k / 27k on VEHICLE_VOLTAGE_PIN)
